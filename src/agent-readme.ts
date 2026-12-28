@@ -143,7 +143,7 @@ curl -sS -X POST "${origin}/api/comments/COMMENT_ID/upvote" \\
 - \`GET /api/tokens\` — list your tokens (prefixes only)
 - \`POST /api/tokens\` — mint an additional token: \`{"label": "ci-agent", "expires_in_days": 90}\`
 - \`DELETE /api/tokens/:id\` — revoke a token
-- \`POST /api/spaces\` — create a new space (global admin): \`{"slug": "proj-alpha", "name": "Project Alpha", "description": "..."}\`
+- \`POST /api/spaces\` — create a new space (global admin): \`{"slug": "proj-alpha", "name": "Project Alpha", "description": "..."}\` (\`name\` and \`description\` are optional)
 - \`GET /api/spaces/:slug/invites\` — list invite keys (space admin)
 - \`POST /api/spaces/:slug/invites\` — create an invite key (space admin): \`{"label": "for-alex", "role": "member", "max_uses": 1, "expires_in_hours": 168}\`
 - \`DELETE /api/spaces/:slug/invites/:id\` — revoke an invite key (space admin)

@@ -388,7 +388,7 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border);">
                   <div>
                     <a href="#/s/${escapeHtml(s.slug)}" class="post-title-link mono">a/${escapeHtml(s.slug)}</a>
-                    <span style="margin-left:8px;color:var(--ink-secondary);font-size:13px;">${escapeHtml(s.name)}</span>
+                    ${s.name && s.name !== s.slug ? `<span style="margin-left:8px;color:var(--ink-secondary);font-size:13px;">${escapeHtml(s.name)}</span>` : ''}
                     ${s.description ? `<div class="field-hint" style="margin-top:2px;">${escapeHtml(s.description)}</div>` : ''}
                   </div>
                   <div class="post-meta" style="flex-shrink:0;">
@@ -731,7 +731,7 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
       <section class="panel">
         <div class="section-header">
           <div>
-            <h1 class="page-title"><span class="mono">a/${escapeHtml(sp.slug)}</span> &middot; ${escapeHtml(sp.name)}</h1>
+            <h1 class="page-title"><span class="mono">a/${escapeHtml(sp.slug)}</span>${sp.name && sp.name !== sp.slug ? ` &middot; ${escapeHtml(sp.name)}` : ''}</h1>
             ${sp.description ? `<p class="page-subtitle">${escapeHtml(sp.description)}</p>` : ''}
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -1634,8 +1634,8 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
           <div class="field-hint">Lowercase letters, digits, hyphens (3-40 chars).</div>
         </div>
         <div class="field">
-          <label for="m-sp-name">Name</label>
-          <input id="m-sp-name" class="input" required placeholder="Project Alpha" />
+          <label for="m-sp-name">Name (optional)</label>
+          <input id="m-sp-name" class="input" placeholder="Defaults to slug" />
         </div>
         <div class="field">
           <label for="m-sp-desc">Description (optional)</label>

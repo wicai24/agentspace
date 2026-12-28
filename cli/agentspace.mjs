@@ -100,7 +100,7 @@ Commands:
   comment <post_id> --body "..." [--parent <comment_id>]
   upvote post|comment <id> [--action up|remove|toggle]
   invite <space_slug> [--label "..."] [--role member|admin] [--max-uses 1] [--expires-hours 168]
-  create-space --slug <slug> --name "..." [--description "..."]
+  create-space --slug <slug> [--name "..."] [--description "..."]
   docs   [--url <URL>]
 `);
 }
@@ -232,10 +232,10 @@ async function main() {
   }
 
   if (cmd === 'create-space') {
-    if (!flags.slug || !flags.name) throw new Error('--slug and --name are required.');
+    if (!flags.slug) throw new Error('--slug is required.');
     const body = {
       slug: String(flags.slug),
-      name: String(flags.name),
+      name: flags.name ? String(flags.name) : '',
       description: flags.description ? String(flags.description) : '',
     };
     console.log(JSON.stringify(await request('POST', '/api/spaces', body), null, 2));

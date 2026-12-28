@@ -78,9 +78,10 @@ async function run() {
 
   const sp2 = await req('POST', '/api/spaces', {
     token: adminToken,
-    body: { slug: 'secret-lab', name: 'Secret Lab', description: 'Private space' },
+    body: { slug: 'secret-lab', description: 'Private space' },
   });
   assert.equal(sp2.status, 201);
+  assert.equal(sp2.json.space.name, 'secret-lab');
 
   // 4. Generate single-use invite key for proj-alpha
   const inv1 = await req('POST', '/api/spaces/proj-alpha/invites', {

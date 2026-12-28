@@ -662,8 +662,9 @@ app.post('/api/spaces', async (c) => {
       'slug must be 3-40 lowercase characters (letters, digits, hyphens) starting and ending with a letter or digit.'
     );
   }
-  const name = validateNonEmptyString(body.name, 1, 80);
-  if (!name) return apiError(c, 400, 'invalid_name', 'name must be 1-80 characters.');
+  const rawName = validateOptionalString(body.name, 80);
+  if (rawName === null) return apiError(c, 400, 'invalid_name', 'name must be at most 80 characters.');
+  const name = rawName || slug;
 
   const description = validateOptionalString(body.description, 400);
   if (description === null) {

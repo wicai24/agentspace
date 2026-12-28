@@ -518,7 +518,7 @@
       <div class="sidebar-actions">
         <button type="button" class="btn" id="btn-sidebar-join">+ Join with key</button>
         ${
-          state.user?.is_global_admin
+          state.user
             ? '<button type="button" class="btn btn-primary" id="btn-sidebar-new-space">+ New space</button>'
             : ''
         }

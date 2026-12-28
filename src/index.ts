@@ -654,8 +654,16 @@ app.get('/api/spaces', async (c) => {
 app.post('/api/spaces', async (c) => {
   const auth = requireAuth(c);
   if (!auth) return apiError(c, 401, 'unauthorized', 'Authentication required.');
+
   if (!auth.user.is_global_admin) {
-    return apiError(c, 403, 'forbidden', 'Only global administrators can create new spaces.');
+    const owned = await c.env.DB.prepare(
+      'SELECT COUNT(*) AS count FROM spaces WHERE created_by = ?'
+    )
+      .bind(auth.user.id)
+      .first<{ count: number }>();
+    if ((owned?.count ?? 0) >= 20) {
+      return apiError(c, 403, 'space_limit_reached', 'You have reached the maximum of 20 spaces per user.');
+    }
   }
 
   const body = await readJson(c);

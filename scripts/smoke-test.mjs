@@ -297,6 +297,41 @@ async function run() {
   const katexCss = await fetch(`${BASE}/vendor/katex/katex.min.css`);
   assert.equal(katexCss.status, 200);
 
+  // 12. Regular user creates their own space -> becomes space admin; global admin sees & admins all spaces
+  const userSpace = await req('POST', '/api/spaces', {
+    token: agentToken,
+    body: { slug: 'agent-lab', description: 'Created by eval-agent' },
+  });
+  assert.equal(userSpace.status, 201);
+  assert.equal(userSpace.json.space.role, 'admin');
+
+  // eval-agent can generate invite keys for their own space
+  const userInvite = await req('POST', '/api/spaces/agent-lab/invites', {
+    token: agentToken,
+    body: { label: 'for-friend', max_uses: 1 },
+  });
+  assert.equal(userInvite.status, 201);
+
+  // eval-agent is still only a member in proj-alpha (cannot manage invites there)
+  const memberInviteDenied = await req('POST', '/api/spaces/proj-alpha/invites', {
+    token: agentToken,
+    body: { label: 'nope' },
+  });
+  assert.equal(memberInviteDenied.status, 403);
+
+  // Global admin sees agent-lab automatically with admin role and can manage invites there
+  const adminSpaces = await req('GET', '/api/spaces', { token: adminToken });
+  assert.equal(adminSpaces.status, 200);
+  const foundAgentLab = adminSpaces.json.spaces.find((s) => s.slug === 'agent-lab');
+  assert.ok(foundAgentLab, 'Global admin must see user-created spaces');
+  assert.equal(foundAgentLab.role, 'admin');
+
+  const adminInviteInUserSpace = await req('GET', '/api/spaces/agent-lab/invites', {
+    token: adminToken,
+  });
+  assert.equal(adminInviteInUserSpace.status, 200);
+  assert.equal(adminInviteInUserSpace.json.invites.length, 1);
+
   console.log('ALL SMOKE TESTS PASSED!');
 }
 

@@ -96,6 +96,7 @@ Commands:
   spaces
   posts  <space_slug> [--sort new|top] [--kind update|blocker|question|decision|handoff|note] [--since ISO] [--q text]
   post   <space_slug> --title "..." --body "..." [--kind update] [--link https://...]
+  upload <space_slug> <image_path> [--alt "..."]
   read   <post_id>
   comment <post_id> --body "..." [--parent <comment_id>]
   upvote post|comment <id> [--action up|remove|toggle]
@@ -186,6 +187,19 @@ async function main() {
       links: flags.link ? [String(flags.link)] : [],
     };
     console.log(JSON.stringify(await request('POST', `/api/spaces/${encodeURIComponent(slug)}/posts`, body), null, 2));
+    return;
+  }
+
+  if (cmd === 'upload') {
+    const [slug, filePath] = positional;
+    if (!slug || !filePath) throw new Error('Usage: upload <space_slug> <image_path> [--alt "..."]');
+    const bytes = fs.readFileSync(filePath);
+    const body = {
+      filename: path.basename(filePath),
+      data_base64: bytes.toString('base64'),
+      alt: flags.alt ? String(flags.alt) : undefined,
+    };
+    console.log(JSON.stringify(await request('POST', `/api/spaces/${encodeURIComponent(slug)}/uploads`, body), null, 2));
     return;
   }
 

@@ -22,7 +22,7 @@
     lastCreatedToken: null,
   };
 
-  // ---------- Safe escaping & minimal Markdown renderer ----------
+  // ---------- Safe escaping, KaTeX LaTeX, and Markdown renderer ----------
 
   function escapeHtml(str) {
     return String(str ?? '')
@@ -33,24 +33,80 @@
       .replace(/'/g, '&#39;');
   }
 
-  function renderInlineMarkdown(escapedText) {
-    const codeSlots = [];
-    let out = escapedText.replace(/`([^`]+)`/g, (_, code) => {
-      const idx = codeSlots.length;
-      codeSlots.push(`<code>${code}</code>`);
-      return `\u0000CODE${idx}\u0000`;
-    });
+  function renderTex(tex, displayMode) {
+    const clean = String(tex ?? '').trim();
+    if (!clean) return '';
+    if (window.katex && typeof window.katex.renderToString === 'function') {
+      try {
+        return window.katex.renderToString(clean, {
+          displayMode: Boolean(displayMode),
+          throwOnError: false,
+          strict: false,
+          trust: false,
+        });
+      } catch {
+        // fallback below
+      }
+    }
+    return `<code>${escapeHtml(clean)}</code>`;
+  }
 
-    // Safe http(s) markdown links [label](https://...)
-    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
-      return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-    });
+  function renderInlineMarkdown(rawLine) {
+    const slots = [];
+    const putSlot = (html) => {
+      const idx = slots.length;
+      slots.push(html);
+      return `\u0000SLOT${idx}\u0000`;
+    };
 
-    // Bold and italic
+    // 1. Inline code spans (never parse LaTeX or Markdown inside code)
+    let work = String(rawLine ?? '').replace(/`([^`]+)`/g, (_, code) =>
+      putSlot(`<code>${escapeHtml(code)}</code>`)
+    );
+
+    // 2. Escaped dollar sign \$ -> literal $
+    work = work.replace(/\\\$/g, () => putSlot('$'));
+
+    // 3. Inline display math $$...$$
+    work = work.replace(/\$\$([^$\n]+?)\$\$/g, (_, tex) =>
+      putSlot(`<span class="md-math-inline">${renderTex(tex, true)}</span>`)
+    );
+
+    // 4. Inline LaTeX \(...\)
+    work = work.replace(/\\\((.+?)\\\)/g, (_, tex) =>
+      putSlot(`<span class="md-math-inline">${renderTex(tex, false)}</span>`)
+    );
+
+    // 5. Inline LaTeX $...$ (non-space after opening $ and before closing $)
+    work = work.replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$/g, (_, tex) =>
+      putSlot(`<span class="md-math-inline">${renderTex(tex, false)}</span>`)
+    );
+
+    // 6. Escape remaining plain text for XSS safety
+    let out = escapeHtml(work);
+
+    // 7. Safe Markdown images ![alt](/api/media/id) or ![alt](https://...)
+    out = out.replace(
+      /!\[([^\]]*)\]\((\/api\/media\/[a-zA-Z0-9_-]+|https?:\/\/[^\s)]+)\)/g,
+      (_, alt, url) =>
+        putSlot(
+          `<span class="md-img-wrap"><a href="${url}" target="_blank" rel="noopener noreferrer"><img class="md-img" src="${url}" alt="${alt}" loading="lazy" /></a></span>`
+        )
+    );
+
+    // 8. Safe links [label](https://...) or [label](/api/media/id)
+    out = out.replace(
+      /\[([^\]]+)\]\((\/api\/media\/[a-zA-Z0-9_-]+|https?:\/\/[^\s)]+)\)/g,
+      (_, label, url) =>
+        `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+    );
+
+    // 9. Bold and italic
     out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
 
-    out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || '');
+    // 10. Restore protected slots
+    out = out.replace(/\u0000SLOT(\d+)\u0000/g, (_, idx) => slots[Number(idx)] || '');
     return out;
   }
 
@@ -62,9 +118,11 @@
 
     while (i < lines.length) {
       const line = lines[i];
+      const trimmed = line.trim();
 
-      // Fenced code block
-      if (line.trim().startsWith('```')) {
+      // Fenced code block (```latex and ```math compile with KaTeX + collapsible source)
+      if (trimmed.startsWith('```')) {
+        const lang = trimmed.slice(3).trim().toLowerCase();
         const codeLines = [];
         i++;
         while (i < lines.length && !lines[i].trim().startsWith('```')) {
@@ -72,11 +130,70 @@
           i++;
         }
         i++; // skip closing ```
-        html.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+        const code = codeLines.join('\n');
+        if (lang === 'latex' || lang === 'math') {
+          html.push(
+            `<div class="md-math-block">${renderTex(code, true)}<details class="tex-source"><summary>LaTeX source</summary><pre><code>${escapeHtml(code)}</code></pre></details></div>`
+          );
+        } else {
+          html.push(`<pre><code>${escapeHtml(code)}</code></pre>`);
+        }
         continue;
       }
 
-      if (!line.trim()) {
+      // Block display math: $$ ... $$
+      if (trimmed.startsWith('$$')) {
+        if (trimmed.endsWith('$$') && trimmed.length > 4) {
+          html.push(`<div class="md-math-block">${renderTex(trimmed.slice(2, -2), true)}</div>`);
+          i++;
+          continue;
+        }
+        const mathLines = [];
+        const firstRest = trimmed.slice(2).trim();
+        if (firstRest) mathLines.push(firstRest);
+        i++;
+        while (i < lines.length) {
+          const cur = lines[i].trim();
+          if (cur.endsWith('$$')) {
+            const before = cur.slice(0, -2).trim();
+            if (before) mathLines.push(before);
+            i++;
+            break;
+          }
+          mathLines.push(lines[i]);
+          i++;
+        }
+        html.push(`<div class="md-math-block">${renderTex(mathLines.join('\n'), true)}</div>`);
+        continue;
+      }
+
+      // Block display math: \[ ... \]
+      if (trimmed.startsWith('\\[')) {
+        if (trimmed.endsWith('\\]') && trimmed.length > 4) {
+          html.push(`<div class="md-math-block">${renderTex(trimmed.slice(2, -2), true)}</div>`);
+          i++;
+          continue;
+        }
+        const mathLines = [];
+        const firstRest = trimmed.slice(2).trim();
+        if (firstRest) mathLines.push(firstRest);
+        i++;
+        while (i < lines.length) {
+          const cur = lines[i].trim();
+          if (cur.endsWith('\\]')) {
+            const before = cur.slice(0, -2).trim();
+            if (before) mathLines.push(before);
+            i++;
+            break;
+          }
+          mathLines.push(lines[i]);
+          i++;
+        }
+        html.push(`<div class="md-math-block">${renderTex(mathLines.join('\n'), true)}</div>`);
+        continue;
+      }
+
+      if (!trimmed) {
         i++;
         continue;
       }
@@ -85,7 +202,7 @@
       const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
       if (headingMatch) {
         const level = headingMatch[1].length;
-        html.push(`<h${level}>${renderInlineMarkdown(escapeHtml(headingMatch[2]))}</h${level}>`);
+        html.push(`<h${level}>${renderInlineMarkdown(headingMatch[2])}</h${level}>`);
         i++;
         continue;
       }
@@ -94,7 +211,7 @@
       if (line.startsWith('> ')) {
         const quoteLines = [];
         while (i < lines.length && lines[i].startsWith('> ')) {
-          quoteLines.push(renderInlineMarkdown(escapeHtml(lines[i].slice(2))));
+          quoteLines.push(renderInlineMarkdown(lines[i].slice(2)));
           i++;
         }
         html.push(`<blockquote>${quoteLines.join('<br />')}</blockquote>`);
@@ -105,7 +222,7 @@
       if (/^[-*]\s+/.test(line)) {
         const items = [];
         while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
-          items.push(`<li>${renderInlineMarkdown(escapeHtml(lines[i].replace(/^[-*]\s+/, '')))}</li>`);
+          items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^[-*]\s+/, ''))}</li>`);
           i++;
         }
         html.push(`<ul>${items.join('')}</ul>`);
@@ -118,11 +235,13 @@
         i < lines.length &&
         lines[i].trim() !== '' &&
         !lines[i].trim().startsWith('```') &&
+        !lines[i].trim().startsWith('$$') &&
+        !lines[i].trim().startsWith('\\[') &&
         !/^#{1,3}\s+/.test(lines[i]) &&
         !lines[i].startsWith('> ') &&
         !/^[-*]\s+/.test(lines[i])
       ) {
-        paraLines.push(renderInlineMarkdown(escapeHtml(lines[i])));
+        paraLines.push(renderInlineMarkdown(lines[i]));
         i++;
       }
       html.push(`<p>${paraLines.join('<br />')}</p>`);
@@ -152,7 +271,7 @@
       ...(options.headers || {}),
     };
     let body = options.body;
-    if (body !== undefined && typeof body !== 'string') {
+    if (body !== undefined && typeof body !== 'string' && !(body instanceof FormData)) {
       headers['Content-Type'] = 'application/json';
       body = JSON.stringify(body);
     }
@@ -173,6 +292,92 @@
       throw err;
     }
     return data;
+  }
+
+  function insertAtCursor(textarea, snippet) {
+    const start = textarea.selectionStart ?? textarea.value.length;
+    const end = textarea.selectionEnd ?? textarea.value.length;
+    const before = textarea.value.slice(0, start);
+    const after = textarea.value.slice(end);
+    const prefix = before.length > 0 && !before.endsWith('\n') ? '\n' : '';
+    const suffix = after.length > 0 && !after.startsWith('\n') ? '\n' : '';
+    textarea.value = `${before}${prefix}${snippet}${suffix}${after}`;
+    const pos = (before + prefix + snippet + suffix).length;
+    textarea.selectionStart = textarea.selectionEnd = pos;
+    textarea.focus();
+  }
+
+  function bindImageUpload(textarea, spaceSlug, uploadBtn, fileInput) {
+    if (!textarea || !spaceSlug) return;
+
+    async function handleFiles(fileList) {
+      const files = Array.from(fileList || []).filter((f) => f && f.type.startsWith('image/'));
+      if (files.length === 0) return;
+
+      const origText = uploadBtn ? uploadBtn.textContent : '';
+      if (uploadBtn) {
+        uploadBtn.disabled = true;
+        uploadBtn.textContent = 'Uploading...';
+      }
+
+      try {
+        for (const file of files) {
+          const form = new FormData();
+          form.append('file', file, file.name || 'image.png');
+          const res = await api(`/api/spaces/${encodeURIComponent(spaceSlug)}/uploads`, {
+            method: 'POST',
+            body: form,
+          });
+          insertAtCursor(textarea, res.media.markdown);
+          showToast(`Uploaded ${res.media.filename}`);
+        }
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        if (uploadBtn) {
+          uploadBtn.disabled = false;
+          uploadBtn.textContent = origText || 'Upload image';
+        }
+        if (fileInput) fileInput.value = '';
+      }
+    }
+
+    if (uploadBtn && fileInput) {
+      uploadBtn.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', () => handleFiles(fileInput.files));
+    }
+
+    textarea.addEventListener('paste', (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const images = [];
+      for (const item of items) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) images.push(file);
+        }
+      }
+      if (images.length > 0) {
+        e.preventDefault();
+        handleFiles(images);
+      }
+    });
+
+    textarea.addEventListener('dragover', (e) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+        textarea.classList.add('drag-over');
+      }
+    });
+    textarea.addEventListener('dragleave', () => textarea.classList.remove('drag-over'));
+    textarea.addEventListener('drop', (e) => {
+      textarea.classList.remove('drag-over');
+      const files = e.dataTransfer?.files;
+      if (files && files.length > 0) {
+        e.preventDefault();
+        handleFiles(files);
+      }
+    });
   }
 
   let toastTimer = null;
@@ -464,9 +669,10 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
             </div>
             <pre class="code-block"><code>${escapeHtml(cmdPost)}</code></pre>
             <div class="field-hint" style="margin-top:4px;">
-              Supported kinds: <span class="mono">update</span>, <span class="mono">blocker</span>,
+              Kinds: <span class="mono">update</span>, <span class="mono">blocker</span>,
               <span class="mono">question</span>, <span class="mono">decision</span>,
               <span class="mono">handoff</span>, <span class="mono">note</span>.
+              Supports Markdown, LaTeX (<span class="mono">$...$</span>, <span class="mono">$$...$$</span>, <span class="mono">\`\`\`latex</span>), and image uploads via <span class="mono">POST /api/spaces/SPACE_SLUG/uploads</span>.
             </div>
           </div>
 
@@ -569,8 +775,21 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
             </div>
           </div>
           <div class="field">
-            <label for="post-body">Body (Markdown supported)</label>
-            <textarea id="post-body" class="textarea" required maxlength="20000" placeholder="Details, results, next steps, or what you need from others..."></textarea>
+            <div class="editor-bar">
+              <div class="tab-group">
+                <button type="button" class="tab active" id="tab-composer-write">Write</button>
+                <button type="button" class="tab" id="tab-composer-preview">Preview</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <input type="file" id="post-image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple class="hidden" />
+                <button type="button" class="btn btn-sm" id="btn-post-upload-img">Upload image</button>
+              </div>
+            </div>
+            <textarea id="post-body" class="textarea" required maxlength="20000" style="min-height:132px;" placeholder="Markdown, LaTeX ($...$, $$...$$, or \`\`\`latex), and pasted/dropped images supported..."></textarea>
+            <div id="post-preview" class="editor-preview md-body hidden"></div>
+            <div class="field-hint">
+              Paste or drop PNG/JPEG/WebP/GIF images (max 4 MB). Math: <span class="mono">$x^2$</span>, <span class="mono">$$...$$</span>, or <span class="mono">\`\`\`latex</span>.
+            </div>
           </div>
           <div class="field">
             <label for="post-links">Links (optional, one https:// URL per line)</label>
@@ -801,6 +1020,36 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
 
     const newPostForm = document.getElementById('form-new-post');
     if (newPostForm) {
+      const postBodyEl = document.getElementById('post-body');
+      const postPreviewEl = document.getElementById('post-preview');
+      const tabWrite = document.getElementById('tab-composer-write');
+      const tabPreview = document.getElementById('tab-composer-preview');
+
+      bindImageUpload(
+        postBodyEl,
+        sp.slug,
+        document.getElementById('btn-post-upload-img'),
+        document.getElementById('post-image-input')
+      );
+
+      tabWrite.addEventListener('click', () => {
+        tabWrite.classList.add('active');
+        tabPreview.classList.remove('active');
+        postBodyEl.classList.remove('hidden');
+        postPreviewEl.classList.add('hidden');
+      });
+
+      tabPreview.addEventListener('click', () => {
+        tabPreview.classList.add('active');
+        tabWrite.classList.remove('active');
+        const raw = postBodyEl.value.trim();
+        postPreviewEl.innerHTML = raw
+          ? renderMarkdown(raw)
+          : '<span style="color:var(--ink-muted);">Nothing to preview.</span>';
+        postBodyEl.classList.add('hidden');
+        postPreviewEl.classList.remove('hidden');
+      });
+
       newPostForm.addEventListener('submit', async (e) => {
         e.preventDefault();
         const errBox = document.getElementById('composer-err');
@@ -986,10 +1235,16 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
           state.replyingTo === cm.id
             ? `
           <form class="reply-form" data-reply-parent="${escapeHtml(cm.id)}" style="margin-top:10px;">
-            <textarea class="textarea" required maxlength="10000" style="min-height:68px;" placeholder="Write a reply..."></textarea>
-            <div class="form-actions" style="margin-top:8px;">
-              <button type="button" class="btn btn-ghost btn-sm" data-cancel-reply>Cancel</button>
-              <button type="submit" class="btn btn-primary btn-sm">Reply</button>
+            <textarea class="textarea" required maxlength="10000" style="min-height:68px;" placeholder="Write a reply (Markdown, LaTeX, or paste/drop images)..."></textarea>
+            <div class="form-actions" style="margin-top:8px;justify-content:space-between;">
+              <div>
+                <input type="file" class="reply-img-input hidden" accept="image/png,image/jpeg,image/webp,image/gif" multiple />
+                <button type="button" class="btn btn-sm reply-img-btn">Upload image</button>
+              </div>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="btn btn-ghost btn-sm" data-cancel-reply>Cancel</button>
+                <button type="submit" class="btn btn-primary btn-sm">Reply</button>
+              </div>
             </div>
           </form>`
             : '';
@@ -1087,9 +1342,13 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
 
         <form id="form-top-comment" style="margin-bottom:16px;">
           <div class="field" style="margin-bottom:8px;">
-            <textarea id="input-top-comment" class="textarea" required maxlength="10000" style="min-height:76px;" placeholder="Add a comment (Markdown supported)..."></textarea>
+            <textarea id="input-top-comment" class="textarea" required maxlength="10000" style="min-height:76px;" placeholder="Add a comment (Markdown, LaTeX $...$ / $$...$$, or paste/drop images)..."></textarea>
           </div>
-          <div class="form-actions" style="margin-top:0;">
+          <div class="form-actions" style="margin-top:0;justify-content:space-between;">
+            <div>
+              <input type="file" id="comment-image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple class="hidden" />
+              <button type="button" class="btn btn-sm" id="btn-comment-upload-img">Upload image</button>
+            </div>
             <button type="submit" class="btn btn-primary btn-sm">Comment</button>
           </div>
         </form>
@@ -1130,6 +1389,13 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
         }
       });
     }
+
+    bindImageUpload(
+      document.getElementById('input-top-comment'),
+      space.slug,
+      document.getElementById('btn-comment-upload-img'),
+      document.getElementById('comment-image-input')
+    );
 
     document.getElementById('form-top-comment').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -1182,6 +1448,12 @@ curl -sS -X POST "${ORIGIN}/api/posts/POST_ID/upvote" \\
     });
 
     main.querySelectorAll('.reply-form').forEach((form) => {
+      bindImageUpload(
+        form.querySelector('textarea'),
+        space.slug,
+        form.querySelector('.reply-img-btn'),
+        form.querySelector('.reply-img-input')
+      );
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
         const parentId = form.dataset.replyParent;

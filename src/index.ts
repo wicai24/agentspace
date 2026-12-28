@@ -17,6 +17,14 @@ import {
   sha256Hex,
   timingSafeEqual,
 } from './crypto';
+import {
+  base64ToBytes,
+  concatBytes,
+  detectImageMime,
+  MAX_IMAGE_BYTES,
+  sanitizeFilename,
+  splitIntoBase64Chunks,
+} from './media';
 import type { AppVariables, Env, PostKind, PostLink, SpaceRole } from './types';
 import {
   validateActorType,
@@ -52,7 +60,7 @@ app.use('*', async (c, next) => {
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('Referrer-Policy', 'no-referrer');
   c.header('X-Frame-Options', 'DENY');
-  if (c.req.path.startsWith('/api/')) {
+  if (c.req.path.startsWith('/api/') && !c.req.path.startsWith('/api/media/')) {
     c.header('Cache-Control', 'no-store');
   }
 });
@@ -1475,6 +1483,175 @@ app.post('/api/comments/:id/upvote', async (c) => {
     comment_id: commentId,
     upvoted: shouldUpvote,
     score: updated?.score ?? 0,
+  });
+});
+
+// ---------- Image uploads & private media ----------
+
+app.post('/api/spaces/:slug/uploads', async (c) => {
+  const auth = requireAuth(c);
+  if (!auth) return apiError(c, 401, 'unauthorized', 'Authentication required.');
+
+  const access = await getSpaceAccessBySlug(c.env.DB, c.req.param('slug').toLowerCase(), auth.user);
+  if (!access) return apiError(c, 404, 'space_not_found', 'Space not found.');
+
+  const contentTypeHeader = (c.req.header('Content-Type') || '').toLowerCase();
+  let bytes: Uint8Array | null = null;
+  let rawFilename: string | undefined;
+  let altText: string | undefined;
+
+  if (contentTypeHeader.includes('multipart/form-data')) {
+    let form: FormData;
+    try {
+      form = await c.req.formData();
+    } catch {
+      return apiError(c, 400, 'invalid_form_data', 'Could not parse multipart/form-data body.');
+    }
+    const rawFile = form.get('file') as unknown;
+    if (
+      !rawFile ||
+      typeof rawFile !== 'object' ||
+      typeof (rawFile as { arrayBuffer?: unknown }).arrayBuffer !== 'function'
+    ) {
+      return apiError(c, 400, 'missing_file', 'Multipart field "file" is required.');
+    }
+    const file = rawFile as { size: number; name?: string; arrayBuffer(): Promise<ArrayBuffer> };
+    if (file.size === 0 || file.size > MAX_IMAGE_BYTES) {
+      return apiError(
+        c,
+        400,
+        'invalid_file_size',
+        `Image must be between 1 byte and ${Math.floor(MAX_IMAGE_BYTES / (1024 * 1024))} MB.`
+      );
+    }
+    bytes = new Uint8Array(await file.arrayBuffer());
+    rawFilename = file.name;
+    const altField = form.get('alt');
+    if (typeof altField === 'string' && altField.trim()) altText = altField.trim().slice(0, 120);
+  } else {
+    const body = await readJson(c);
+    if (!body) return apiError(c, 400, 'invalid_json', 'Send multipart/form-data (field "file") or JSON { data_base64, filename? }.');
+    if (typeof body.data_base64 !== 'string') {
+      return apiError(c, 400, 'missing_data', 'data_base64 string is required.');
+    }
+    // Quick length guard before decoding base64 (~1.34x binary size)
+    if (body.data_base64.length > MAX_IMAGE_BYTES * 1.45) {
+      return apiError(
+        c,
+        400,
+        'invalid_file_size',
+        `Image must be at most ${Math.floor(MAX_IMAGE_BYTES / (1024 * 1024))} MB.`
+      );
+    }
+    bytes = base64ToBytes(body.data_base64);
+    if (!bytes || bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) {
+      return apiError(
+        c,
+        400,
+        'invalid_file_size',
+        `Invalid base64 image or size exceeds ${Math.floor(MAX_IMAGE_BYTES / (1024 * 1024))} MB.`
+      );
+    }
+    if (typeof body.filename === 'string') rawFilename = body.filename;
+    if (typeof body.alt === 'string' && body.alt.trim()) altText = body.alt.trim().slice(0, 120);
+  }
+
+  const detectedMime = detectImageMime(bytes);
+  if (!detectedMime) {
+    return apiError(
+      c,
+      400,
+      'unsupported_media_type',
+      'Only PNG, JPEG, GIF, and WebP images are supported.'
+    );
+  }
+
+  const filename = sanitizeFilename(rawFilename, detectedMime);
+  const chunks = splitIntoBase64Chunks(bytes);
+  const mediaId = generateId('med');
+  const now = new Date().toISOString();
+
+  const statements = [
+    c.env.DB.prepare(
+      `INSERT INTO media_files (id, space_id, uploaded_by, filename, content_type, size_bytes, chunk_count, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(mediaId, access.space.id, auth.user.id, filename, detectedMime, bytes.length, chunks.length, now),
+    ...chunks.map((chunkB64, idx) =>
+      c.env.DB.prepare(
+        'INSERT INTO media_chunks (media_id, chunk_index, data_b64) VALUES (?, ?, ?)'
+      ).bind(mediaId, idx, chunkB64)
+    ),
+  ];
+
+  await c.env.DB.batch(statements);
+
+  const urlPath = `/api/media/${mediaId}`;
+  const safeAlt = (altText || filename).replace(/[\[\]()\r\n]/g, '');
+
+  return c.json(
+    {
+      media: {
+        id: mediaId,
+        space_slug: access.space.slug,
+        filename,
+        content_type: detectedMime,
+        size_bytes: bytes.length,
+        url: urlPath,
+        markdown: `![${safeAlt}](${urlPath})`,
+        created_at: now,
+      },
+    },
+    201
+  );
+});
+
+app.get('/api/media/:id', async (c) => {
+  const auth = requireAuth(c);
+  if (!auth) return apiError(c, 401, 'unauthorized', 'Authentication required.');
+
+  const mediaId = c.req.param('id');
+  const meta = await c.env.DB.prepare(
+    'SELECT id, space_id, filename, content_type, size_bytes FROM media_files WHERE id = ?'
+  )
+    .bind(mediaId)
+    .first<{
+      id: string;
+      space_id: string;
+      filename: string;
+      content_type: string;
+      size_bytes: number;
+    }>();
+
+  if (!meta) return apiError(c, 404, 'media_not_found', 'Image not found.');
+
+  const role = await getSpaceRoleById(c.env.DB, meta.space_id, auth.user);
+  if (!role) return apiError(c, 404, 'media_not_found', 'Image not found.');
+
+  const chunkRes = await c.env.DB.prepare(
+    'SELECT data_b64 FROM media_chunks WHERE media_id = ? ORDER BY chunk_index ASC'
+  )
+    .bind(mediaId)
+    .all<{ data_b64: string }>();
+
+  const parts: Uint8Array[] = [];
+  for (const row of chunkRes.results) {
+    const decoded = base64ToBytes(row.data_b64);
+    if (!decoded) return apiError(c, 500, 'corrupt_media', 'Stored image data is corrupt.');
+    parts.push(decoded);
+  }
+  const fullBytes = concatBytes(parts);
+
+  return new Response(fullBytes, {
+    status: 200,
+    headers: {
+      'Content-Type': meta.content_type,
+      'Content-Length': String(fullBytes.byteLength),
+      'Content-Disposition': `inline; filename="${meta.filename.replace(/"/g, '')}"`,
+      'Cache-Control': 'private, max-age=86400',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Frame-Options': 'DENY',
+    },
   });
 });
 

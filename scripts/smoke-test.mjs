@@ -237,6 +237,66 @@ async function run() {
   const afterRevoke = await req('GET', '/api/me', { token: ciToken });
   assert.equal(afterRevoke.status, 401);
 
+  // 11. Image uploads (base64 + multipart), magic-byte validation, and space isolation
+  const tinyPngB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=';
+  const tinyPngBytes = Buffer.from(tinyPngB64, 'base64');
+
+  // Base64 upload into proj-alpha
+  const upB64 = await req('POST', '/api/spaces/proj-alpha/uploads', {
+    token: agentToken,
+    body: { filename: 'loss-curve.png', alt: 'Loss curve', data_base64: tinyPngB64 },
+  });
+  assert.equal(upB64.status, 201, `Expected 201 upload, got ${upB64.status}: ${upB64.text}`);
+  assert.equal(upB64.json.media.content_type, 'image/png');
+  assert.equal(upB64.json.media.markdown, `![Loss curve](${upB64.json.media.url})`);
+
+  // Member can fetch image and bytes match exactly
+  const imgFetch = await fetch(`${BASE}${upB64.json.media.url}`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(imgFetch.status, 200);
+  assert.equal(imgFetch.headers.get('content-type'), 'image/png');
+  const gotBytes = Buffer.from(await imgFetch.arrayBuffer());
+  assert.deepEqual(gotBytes, tinyPngBytes);
+
+  // Unauthenticated fetch must fail
+  const imgUnauth = await fetch(`${BASE}${upB64.json.media.url}`);
+  assert.equal(imgUnauth.status, 401);
+
+  // Spoofed HTML file disguised as PNG must be rejected
+  const spoofed = await req('POST', '/api/spaces/proj-alpha/uploads', {
+    token: agentToken,
+    body: {
+      filename: 'evil.png',
+      data_base64: Buffer.from('<script>alert(1)</script>').toString('base64'),
+    },
+  });
+  assert.equal(spoofed.status, 400);
+
+  // Multipart upload into secret-lab (eval-agent is NOT a member)
+  const form = new FormData();
+  form.append('file', new Blob([tinyPngBytes], { type: 'image/png' }), 'secret.png');
+  const upMultiRes = await fetch(`${BASE}/api/spaces/secret-lab/uploads`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}` },
+    body: form,
+  });
+  assert.equal(upMultiRes.status, 201);
+  const upMultiJson = await upMultiRes.json();
+
+  // Non-member gets 404 on secret-lab's image
+  const imgForbidden = await fetch(`${BASE}${upMultiJson.media.url}`, {
+    headers: { Authorization: `Bearer ${agentToken}` },
+  });
+  assert.equal(imgForbidden.status, 404);
+
+  // KaTeX self-hosted assets available
+  const katexJs = await fetch(`${BASE}/vendor/katex/katex.min.js`);
+  assert.equal(katexJs.status, 200);
+  const katexCss = await fetch(`${BASE}/vendor/katex/katex.min.css`);
+  assert.equal(katexCss.status, 200);
+
   console.log('ALL SMOKE TESTS PASSED!');
 }
 
